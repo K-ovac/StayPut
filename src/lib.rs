@@ -1,14 +1,11 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+#![allow(non_snake_case)]
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+//! StayPut core data model: sector packing, JSON slots, config, hotkey parsing, and logging.
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub mod config;
+pub mod hotkey;
+pub mod log;
+pub mod offsets;
+pub mod sector;
+pub mod slot;
+pub mod time;
