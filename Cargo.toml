@@ -1,0 +1,7 @@
+[package]
+name = "StayPut"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+crate-type = ["cdylib"]
