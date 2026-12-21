@@ -15,6 +15,7 @@ pub mod probe;
 pub mod sector;
 pub mod slot;
 pub mod time;
+pub mod x64;
 
 #[cfg(windows)]
 mod game;
@@ -323,9 +324,11 @@ mod windows_plugin {
 
         if config.enable_save_probe {
             match probe::install(base, config.probe_all_files) {
-                Ok(n) => log::info(&format!(
-                    "Save probe enabled: patched {n} CreateFileW IAT {} (probe_all_files={})",
-                    if n == 1 { "entry" } else { "entries" },
+                Ok(summary) => log::info(&format!(
+                    "Save probe enabled: file_open_imports={} iat_patches={} inline_hooks={} (probe_all_files={})",
+                    summary.file_open_imports,
+                    summary.iat_patches,
+                    summary.inline_hooks,
                     config.probe_all_files
                 )),
                 Err(e) => log::warn(&format!("Save probe installation failed: {e}")),
