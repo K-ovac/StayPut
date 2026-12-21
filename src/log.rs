@@ -59,3 +59,20 @@ pub fn debug(msg: &str) {
         write_line("DEBUG", msg);
     }
 }
+
+/// Writes a pre-formatted diagnostic probe line verbatim (e.g. `[PROBE] CreateFileW ...`).
+pub fn probe_line(line: &str) {
+    let with_nl = format!("{line}\n");
+    if let Some(path) = LOG_PATH.get() {
+        match OpenOptions::new().create(true).append(true).open(path) {
+            Ok(mut f) => {
+                let _ = f.write_all(with_nl.as_bytes());
+            }
+            Err(_) => {
+                eprint!("{with_nl}");
+            }
+        }
+    } else {
+        eprint!("{with_nl}");
+    }
+}

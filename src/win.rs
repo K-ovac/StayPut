@@ -146,3 +146,69 @@ pub fn safe_write_bytes(addr: usize, src: &[u8]) -> bool {
     }
     true
 }
+
+/// Reads a NUL-terminated ASCII/UTF-8 C string from VirtualQuery-validated readable memory,
+/// bounded to `max_len` bytes (returns None if the start pointer is unreadable/null).
+pub fn read_c_string(addr: usize, max_len: usize) -> Option<String> {
+    if addr < 0x10000 || max_len == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(max_len.min(256));
+    let mut cur = addr;
+    while out.len() < max_len {
+        let r = query_region(cur)?;
+        if !r.readable || r.end <= cur {
+            return None;
+        }
+        let take = (r.end - cur).min(max_len - out.len());
+        for _ in 0..take {
+            // SAFETY: `cur` is inside a VirtualQuery-validated readable region.
+            let b = unsafe { std::ptr::read_unaligned(cur as *const u8) };
+            if b == 0 {
+                return Some(String::from_utf8_lossy(&out).into_owned());
+            }
+            out.push(b);
+            cur += 1;
+            if out.len() >= max_len {
+                break;
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Reads a NUL-terminated UTF-16 string from VirtualQuery-validated readable memory,
+/// bounded to `max_chars` UTF-16 code units.
+pub fn read_wide_string(ptr: *const u16, max_chars: usize) -> Option<String> {
+    if ptr.is_null() || max_chars == 0 {
+        return None;
+    }
+    let mut out: Vec<u16> = Vec::with_capacity(max_chars.min(128));
+    let mut cur = ptr as usize;
+    while out.len() < max_chars {
+        let r = query_region(cur)?;
+        if !r.readable || r.end <= cur {
+            return None;
+        }
+        let units_avail = (r.end - cur) / 2;
+        if units_avail == 0 {
+            break;
+        }
+        let take = units_avail.min(max_chars - out.len());
+        let mut done = false;
+        for _ in 0..take {
+            // SAFETY: `cur` is inside a VirtualQuery-validated readable region.
+            let u = unsafe { std::ptr::read_unaligned(cur as *const u16) };
+            cur += 2;
+            if u == 0 {
+                done = true;
+                break;
+            }
+            out.push(u);
+        }
+        if done {
+            break;
+        }
+    }
+    Some(String::from_utf16_lossy(&out))
+}

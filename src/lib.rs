@@ -11,6 +11,7 @@ pub mod config;
 pub mod hotkey;
 pub mod log;
 pub mod offsets;
+pub mod probe;
 pub mod sector;
 pub mod slot;
 pub mod time;
@@ -43,7 +44,7 @@ mod windows_plugin {
     use crate::log;
     use crate::offsets::RVA_MAIN_TICK_CALLSITE;
     use crate::slot::StayPutPaths;
-    use crate::{game, hook};
+    use crate::{game, hook, probe};
 
     static INIT_STARTED: AtomicBool = AtomicBool::new(false);
     static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -279,11 +280,13 @@ mod windows_plugin {
             parse_combo_or_default(&config.hotkeys.toggle_ui, &defaults.toggle_ui, "toggle_ui"),
         ];
         log::info(&format!(
-            "Config: quick_save='{}' quick_load='{}' toggle_ui='{}' zero_velocity_on_load={}",
+            "Config: quick_save='{}' quick_load='{}' toggle_ui='{}' zero_velocity_on_load={} enable_save_probe={} probe_all_files={}",
             config.hotkeys.quick_save,
             config.hotkeys.quick_load,
             config.hotkeys.toggle_ui,
-            config.zero_velocity_on_load
+            config.zero_velocity_on_load,
+            config.enable_save_probe,
+            config.probe_all_files
         ));
 
         let api = resolve_user32();
@@ -317,6 +320,19 @@ mod windows_plugin {
             base + RVA_MAIN_TICK_CALLSITE,
             crate::offsets::RVA_MAIN_TICK_ORIG_TARGET
         ));
+
+        if config.enable_save_probe {
+            match probe::install(base, config.probe_all_files) {
+                Ok(n) => log::info(&format!(
+                    "Save probe enabled: patched {n} CreateFileW IAT {} (probe_all_files={})",
+                    if n == 1 { "entry" } else { "entries" },
+                    config.probe_all_files
+                )),
+                Err(e) => log::warn(&format!("Save probe installation failed: {e}")),
+            }
+        } else {
+            log::info("Save probe disabled by config (enable_save_probe=false)");
+        }
 
         // Initialize tick-thread state strictly before patching the callsite.
         {
@@ -406,7 +422,8 @@ mod windows_plugin {
             DLL_PROCESS_DETACH => {
                 SHUTDOWN.store(true, Ordering::SeqCst);
                 if !reserved.is_null() {
-                    // Dynamic FreeLibrary unload (not process termination): restore callsite.
+                    // Dynamic FreeLibrary unload (not process termination): restore patches.
+                    probe::uninstall();
                     hook::uninstall();
                 }
                 TRUE
