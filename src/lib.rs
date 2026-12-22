@@ -31,6 +31,7 @@ mod windows_plugin {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
 
     use windows_sys::Win32::Foundation::{CloseHandle, TRUE};
     use windows_sys::Win32::System::LibraryLoader::{
@@ -44,7 +45,8 @@ mod windows_plugin {
     use crate::hotkey::KeyCombo;
     use crate::log;
     use crate::offsets::RVA_MAIN_TICK_CALLSITE;
-    use crate::slot::StayPutPaths;
+    use crate::probe::{SaveIoEvent, SlotVersion};
+    use crate::slot::{SidecarLoad, StayPutPaths, load_sidecar_for};
     use crate::{game, hook, probe};
 
     static INIT_STARTED: AtomicBool = AtomicBool::new(false);
@@ -63,12 +65,43 @@ mod windows_plugin {
         get_window_thread_process_id: GetWindowThreadProcessIdFn,
     }
 
+    struct PendingLoad {
+        slot: String,
+        version: u32,
+        started_at: Instant,
+        started_tick: u64,
+        last_log_at: Option<Instant>,
+        last_ped: u64,
+        last_paused: Option<bool>,
+        ready_ticks: u32,
+    }
+
+    impl PendingLoad {
+        fn new(sv: SlotVersion, now: Instant, tick: u64) -> Self {
+            Self {
+                slot: sv.slot,
+                version: sv.version,
+                started_at: now,
+                started_tick: tick,
+                last_log_at: None,
+                last_ped: 0,
+                last_paused: None,
+                ready_ticks: 0,
+            }
+        }
+    }
+
     struct TickState {
         paths: StayPutPaths,
         zero_velocity_on_load: bool,
         combos: [Option<KeyCombo>; 3],
         prev_down: [bool; 3],
         api: Option<User32Api>,
+        tick_count: u64,
+        last_tick: Option<Instant>,
+        tick_hz: f64,
+        pending_save: Option<SlotVersion>,
+        pending_load: Option<PendingLoad>,
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -199,6 +232,173 @@ mod windows_plugin {
         }
     }
 
+    fn update_tick_rate(state: &mut TickState, now: Instant) -> f64 {
+        if let Some(last) = state.last_tick {
+            let dt = now.duration_since(last).as_secs_f64();
+            if dt > 0.0 && dt.is_finite() {
+                let inst = 1.0 / dt;
+                state.tick_hz = if state.tick_hz > 0.0 {
+                    state.tick_hz * 0.8 + inst * 0.2
+                } else {
+                    inst
+                };
+            }
+        }
+        state.last_tick = Some(now);
+        state.tick_hz
+    }
+
+    fn apply_sidecar_for_load(
+        base: u64,
+        paths: &StayPutPaths,
+        slot: &str,
+        version: u32,
+        zero_velocity_on_load: bool,
+    ) {
+        let Some(path) = paths.sidecar_path(slot) else {
+            log::warn(&format!("Invalid sidecar slot id '{slot}'; load skipped"));
+            return;
+        };
+        match load_sidecar_for(&path, version) {
+            Ok(SidecarLoad::Missing) => log::info(&format!(
+                "No sidecar for slot={slot} version={version} at {}; nothing to apply",
+                path.display()
+            )),
+            Ok(SidecarLoad::VersionMismatch { found }) => log::info(&format!(
+                "Sidecar version mismatch for slot={slot}: file={found}, loaded={version} at {}; nothing to apply",
+                path.display()
+            )),
+            Ok(SidecarLoad::Loaded(sidecar)) => {
+                if let Err(e) = game::apply_sidecar(base, &sidecar, zero_velocity_on_load) {
+                    log::error(&format!(
+                        "Sidecar apply failed for slot={slot} version={version}: {e}"
+                    ));
+                }
+            }
+            Err(e) => log::error(&format!(
+                "Sidecar load failed for slot={slot} version={version}: {e}"
+            )),
+        }
+    }
+
+    fn handle_pending_load(base: u64, state: &mut TickState, now: Instant) {
+        let obs = game::observe_load(base);
+        let hz = state.tick_hz;
+        let tick_count = state.tick_count;
+        let apply = {
+            let Some(pending) = state.pending_load.as_mut() else {
+                return;
+            };
+            pending.ready_ticks = if obs.is_ready() {
+                pending.ready_ticks.saturating_add(1)
+            } else {
+                0
+            };
+            let state_changed =
+                pending.last_ped != obs.ped || pending.last_paused != Some(obs.paused);
+            let log_due = pending
+                .last_log_at
+                .is_none_or(|t| now.duration_since(t).as_millis() >= 200);
+            if state_changed || log_due || obs.is_ready() {
+                let pos = obs
+                    .world_pos
+                    .map(|p| format!("[{:.3}, {:.3}, {:.3}]", p[0], p[1], p[2]))
+                    .unwrap_or_else(|| "n/a".to_string());
+                let ped_type = obs
+                    .ped_type
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| "n/a".to_string());
+                log::info(&format!(
+                    "[LOAD] wait slot={} version={} elapsed_ms={} ticks={} tick_hz={:.1} ped=0x{:X} ped_type={} pos={} paused={} ready_ticks={}",
+                    pending.slot,
+                    pending.version,
+                    now.duration_since(pending.started_at).as_millis(),
+                    tick_count.saturating_sub(pending.started_tick),
+                    hz,
+                    obs.ped,
+                    ped_type,
+                    pos,
+                    obs.paused,
+                    pending.ready_ticks
+                ));
+                pending.last_log_at = Some(now);
+            }
+            pending.last_ped = obs.ped;
+            pending.last_paused = Some(obs.paused);
+            pending.ready_ticks >= 2
+        };
+        if apply {
+            let Some(pending) = state.pending_load.take() else {
+                return;
+            };
+            log::info(&format!(
+                "Load finished slot={} version={} after {} ticks; applying sidecar",
+                pending.slot,
+                pending.version,
+                tick_count.saturating_sub(pending.started_tick)
+            ));
+            apply_sidecar_for_load(
+                base,
+                &state.paths,
+                &pending.slot,
+                pending.version,
+                state.zero_velocity_on_load,
+            );
+        }
+    }
+
+    fn process_sidecar_events(base: u64, state: &mut TickState, now: Instant) {
+        let tick_count = state.tick_count;
+        for event in probe::take_events() {
+            match event {
+                SaveIoEvent::Save(sv) => {
+                    if state.pending_save.as_ref() != Some(&sv) {
+                        log::info(&format!(
+                            "Save event slot={} version={}",
+                            sv.slot, sv.version
+                        ));
+                        state.pending_save = Some(sv);
+                    }
+                }
+                SaveIoEvent::Load(sv) => match state.pending_load.as_mut() {
+                    Some(pending) if pending.slot == sv.slot && pending.version == sv.version => {
+                        log::debug(&format!(
+                            "Duplicate load event collapsed: slot={} version={}",
+                            sv.slot, sv.version
+                        ));
+                    }
+                    Some(pending) => {
+                        log::warn(&format!(
+                            "Load event slot={} version={} replaces pending slot={} version={}",
+                            sv.slot, sv.version, pending.slot, pending.version
+                        ));
+                        *pending = PendingLoad::new(sv, now, tick_count);
+                    }
+                    None => {
+                        log::info(&format!(
+                            "Load event slot={} version={}",
+                            sv.slot, sv.version
+                        ));
+                        state.pending_load = Some(PendingLoad::new(sv, now, tick_count));
+                    }
+                },
+            }
+        }
+
+        if let Some(sv) = state.pending_save.take() {
+            if let Err(e) = game::save_sidecar_for_slot(base, &state.paths, &sv.slot, sv.version) {
+                log::error(&format!(
+                    "Sidecar save failed for slot={} version={}: {e}",
+                    sv.slot, sv.version
+                ));
+            }
+        }
+
+        if state.pending_load.is_some() {
+            handle_pending_load(base, state, now);
+        }
+    }
+
     /// Called by the 33-byte trampoline right after the original main tick returns.
     extern "system" fn on_main_tick() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -212,6 +412,10 @@ mod windows_plugin {
             let Some(state) = guard.as_mut() else {
                 return;
             };
+            let now = Instant::now();
+            let _hz = update_tick_rate(state, now);
+            state.tick_count = state.tick_count.wrapping_add(1);
+            process_sidecar_events(base, state, now);
             poll_hotkeys(base, state);
         }));
     }
@@ -322,19 +526,17 @@ mod windows_plugin {
             crate::offsets::RVA_MAIN_TICK_ORIG_TARGET
         ));
 
-        if config.enable_save_probe {
-            match probe::install(base, config.probe_all_files) {
-                Ok(summary) => log::info(&format!(
-                    "Save probe enabled: file_open_imports={} iat_patches={} inline_hooks={} (probe_all_files={})",
-                    summary.file_open_imports,
-                    summary.iat_patches,
-                    summary.inline_hooks,
-                    config.probe_all_files
-                )),
-                Err(e) => log::warn(&format!("Save probe installation failed: {e}")),
-            }
-        } else {
-            log::info("Save probe disabled by config (enable_save_probe=false)");
+        // The CreateFile hook is permanent; enable_save_probe only controls detailed [PROBE] logs.
+        match probe::install(base, config.probe_all_files, config.enable_save_probe) {
+            Ok(summary) => log::info(&format!(
+                "File-open sidecar hook active: file_open_imports={} iat_patches={} inline_hooks={} (detailed_probe_log={}, probe_all_files={})",
+                summary.file_open_imports,
+                summary.iat_patches,
+                summary.inline_hooks,
+                config.enable_save_probe,
+                config.probe_all_files
+            )),
+            Err(e) => log::warn(&format!("File-open sidecar hook installation failed: {e}")),
         }
 
         // Initialize tick-thread state strictly before patching the callsite.
@@ -346,6 +548,11 @@ mod windows_plugin {
                 combos,
                 prev_down: [false; 3],
                 api,
+                tick_count: 0,
+                last_tick: None,
+                tick_hz: 0.0,
+                pending_save: None,
+                pending_load: None,
             });
         }
 

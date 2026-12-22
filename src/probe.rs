@@ -1,10 +1,13 @@
-//! Temporary runtime diagnostic probe for discovering native save/load RVAs.
+//! Runtime file-open hook for binding StayPut sidecars to game save slots.
 //!
 //! On Windows this scans/logs file-open imports in the game module IAT, patches
 //! `CreateFileW` / `CreateFileA` / `CreateFile2` IAT slots, and additionally installs
 //! safe inline trampoline hooks on the `kernelbase.dll` exports (falling back to
 //! `kernel32.dll`). Every detour calls the original function first with identical
 //! arguments and returns its result unchanged.
+//!
+//! The hook always parses `SARC####~<hash>\v<N>` save paths and queues slot/version
+//! events for the main tick thread. Detailed `[PROBE]` logging is optional.
 
 pub const GENERIC_READ: u32 = 0x8000_0000;
 pub const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -24,6 +27,158 @@ pub fn file_mode(access: u32) -> &'static str {
         (false, true) => "W",
         _ => "R",
     }
+}
+
+fn read_access(access: u32) -> bool {
+    access & (GENERIC_READ | FILE_READ_DATA) != 0
+}
+
+fn write_access(access: u32) -> bool {
+    access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA) != 0
+}
+
+/// Parsed save path component: `...\SARC####~<hash>\v<N>[.new]\<file>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SarcPath {
+    pub slot: String,
+    pub version: u32,
+    pub is_new: bool,
+    pub file: String,
+}
+
+/// Slot id (`SARC####`) and game save version (`v<N>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotVersion {
+    pub slot: String,
+    pub version: u32,
+}
+
+/// File-open event queued by the IO thread for the main tick thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveIoEvent {
+    Save(SlotVersion),
+    Load(SlotVersion),
+}
+
+fn parse_sarc_slot(component: &str) -> Option<String> {
+    let b = component.as_bytes();
+    if b.len() < 9 || !b[..4].eq_ignore_ascii_case(b"SARC") {
+        return None;
+    }
+    if !b[4..8].iter().all(|c| c.is_ascii_digit()) || b[8] != b'~' || b.len() == 9 {
+        return None;
+    }
+    Some(format!("SARC{}", &component[4..8]))
+}
+
+fn parse_version_component(component: &str) -> Option<(u32, bool)> {
+    let b = component.as_bytes();
+    if b.is_empty() || !b[0].eq_ignore_ascii_case(&b'v') {
+        return None;
+    }
+    let (digits, is_new) = if b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".new") {
+        (&component[1..component.len() - 4], true)
+    } else {
+        (&component[1..], false)
+    };
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let version = digits.parse::<u32>().ok()?;
+    Some((version, is_new))
+}
+
+/// Parses a Windows or slash-separated path containing a `SARC####~<hash>` component
+/// followed by a `v<N>` / `v<N>.new` component and optional file component.
+pub fn parse_sarc_path(path: &str) -> Option<SarcPath> {
+    let parts: Vec<&str> = path
+        .split(|c| c == '\\' || c == '/')
+        .filter(|p| !p.is_empty())
+        .collect();
+    for i in 0..parts.len().saturating_sub(1) {
+        let Some(slot) = parse_sarc_slot(parts[i]) else {
+            continue;
+        };
+        let Some((version, is_new)) = parse_version_component(parts[i + 1]) else {
+            continue;
+        };
+        let file = parts.get(i + 2).copied().unwrap_or("").to_string();
+        return Some(SarcPath {
+            slot,
+            version,
+            is_new,
+            file,
+        });
+    }
+    None
+}
+
+pub fn has_frame_at_rva(frames: &[u64], base: u64, image_size: u64, rva: u64) -> bool {
+    if base == 0 || image_size == 0 {
+        return false;
+    }
+    let Some(end) = base.checked_add(image_size) else {
+        return false;
+    };
+    let Some(target) = base.checked_add(rva) else {
+        return false;
+    };
+    target < end && frames.contains(&target)
+}
+
+/// Classifies a file open into a save/load event using the parsed SARC path and stack.
+pub fn classify_parsed_file_open(
+    info: &SarcPath,
+    access: u32,
+    frames: &[u64],
+    base: u64,
+    image_size: u64,
+) -> Option<SaveIoEvent> {
+    let slot_version = || SlotVersion {
+        slot: info.slot.clone(),
+        version: info.version,
+    };
+    if write_access(access) && info.is_new && info.file.eq_ignore_ascii_case("manifest") {
+        return Some(SaveIoEvent::Save(slot_version()));
+    }
+    if read_access(access)
+        && !write_access(access)
+        && !info.is_new
+        && !info.file.is_empty()
+        && has_frame_at_rva(
+            frames,
+            base,
+            image_size,
+            crate::offsets::RVA_LOAD_FILE_STACK_MARKER,
+        )
+    {
+        return Some(SaveIoEvent::Load(slot_version()));
+    }
+    None
+}
+
+pub fn classify_file_open(
+    path: &str,
+    access: u32,
+    frames: &[u64],
+    base: u64,
+    image_size: u64,
+) -> Option<SaveIoEvent> {
+    let info = parse_sarc_path(path)?;
+    classify_parsed_file_open(&info, access, frames, base, image_size)
+}
+
+static PENDING_IO_EVENTS: std::sync::Mutex<Vec<SaveIoEvent>> = std::sync::Mutex::new(Vec::new());
+
+pub fn push_event(event: SaveIoEvent) {
+    let mut guard = PENDING_IO_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.push(event);
+}
+
+/// Drains queued file-open events on the main tick thread.
+pub fn take_events() -> Vec<SaveIoEvent> {
+    let mut guard = PENDING_IO_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *guard)
 }
 
 pub fn is_skipped_path(path: &str) -> bool {
@@ -133,7 +288,9 @@ mod imp {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, SetLastError,
+    };
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -245,6 +402,7 @@ mod imp {
     static PROBE_BASE: AtomicU64 = AtomicU64::new(0);
     static IMAGE_SIZE: AtomicU64 = AtomicU64::new(0);
     static PROBE_ALL: AtomicBool = AtomicBool::new(false);
+    static DETAIL_LOG: AtomicBool = AtomicBool::new(false);
     static ENABLED: AtomicBool = AtomicBool::new(false);
     static CAPTURE_BT: AtomicUsize = AtomicUsize::new(0);
     static PATCHED_IAT: Mutex<Vec<PatchedEntry>> = Mutex::new(Vec::new());
@@ -731,11 +889,17 @@ mod imp {
                 template_file,
             )
         };
+        // SAFETY: GetLastError is thread-local and safe to call at any time.
+        let saved_last_error = unsafe { GetLastError() };
         leave_call_depth();
         if depth == 0 && ENABLED.load(Ordering::Relaxed) {
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 probe_call(ApiKind::W, file_name as usize, desired_access);
             }));
+        }
+        // SAFETY: restore the original call's last-error value after our logging/hooking work.
+        unsafe {
+            SetLastError(saved_last_error);
         }
         result
     }
@@ -767,11 +931,17 @@ mod imp {
                 template_file,
             )
         };
+        // SAFETY: GetLastError is thread-local and safe to call at any time.
+        let saved_last_error = unsafe { GetLastError() };
         leave_call_depth();
         if depth == 0 && ENABLED.load(Ordering::Relaxed) {
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 probe_call(ApiKind::A, file_name as usize, desired_access);
             }));
+        }
+        // SAFETY: restore the original call's last-error value after our logging/hooking work.
+        unsafe {
+            SetLastError(saved_last_error);
         }
         result
     }
@@ -799,11 +969,17 @@ mod imp {
                 extended_parameters,
             )
         };
+        // SAFETY: GetLastError is thread-local and safe to call at any time.
+        let saved_last_error = unsafe { GetLastError() };
         leave_call_depth();
         if depth == 0 && ENABLED.load(Ordering::Relaxed) {
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 probe_call(ApiKind::Two, file_name as usize, desired_access);
             }));
+        }
+        // SAFETY: restore the original call's last-error value after our logging/hooking work.
+        unsafe {
+            SetLastError(saved_last_error);
         }
         result
     }
@@ -822,49 +998,74 @@ mod imp {
         if path.is_empty() {
             return;
         }
-        if !super::should_log_call(&path, desired_access, PROBE_ALL.load(Ordering::Relaxed)) {
+        let sarc = super::parse_sarc_path(&path);
+        let detail = DETAIL_LOG.load(Ordering::Relaxed);
+        let log_this = detail
+            && super::should_log_call(&path, desired_access, PROBE_ALL.load(Ordering::Relaxed));
+        if sarc.is_none() && !log_this {
             return;
         }
-        let mut raw_frames = [std::ptr::null_mut::<c_void>(); 12];
-        let mut count = 0usize;
-        let bt_addr = CAPTURE_BT.load(Ordering::Acquire);
-        if bt_addr != 0 {
-            // SAFETY: resolved ntdll!RtlCaptureStackBackTrace entrypoint.
-            let capture: RtlCaptureStackBackTraceFn = unsafe { std::mem::transmute(bt_addr) };
-            count =
-                unsafe { capture(1, 12, raw_frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
-        }
-        let count = count.min(raw_frames.len());
-        let mut frames = Vec::with_capacity(count);
-        for ptr in raw_frames.iter().take(count) {
-            let addr = *ptr as usize as u64;
-            if addr != 0 {
-                frames.push(addr);
+        let mut frames = Vec::new();
+        if sarc.is_some() {
+            let mut raw_frames = [std::ptr::null_mut::<c_void>(); 12];
+            let mut count = 0usize;
+            let bt_addr = CAPTURE_BT.load(Ordering::Acquire);
+            if bt_addr != 0 {
+                // SAFETY: resolved ntdll!RtlCaptureStackBackTrace entrypoint.
+                let capture: RtlCaptureStackBackTraceFn = unsafe { std::mem::transmute(bt_addr) };
+                count = unsafe { capture(1, 12, raw_frames.as_mut_ptr(), std::ptr::null_mut()) }
+                    as usize;
+            }
+            let count = count.min(raw_frames.len());
+            frames.reserve(count);
+            for ptr in raw_frames.iter().take(count) {
+                let addr = *ptr as usize as u64;
+                if addr != 0 {
+                    frames.push(addr);
+                }
             }
         }
-        let line = super::format_probe_line(
-            api.name(),
-            &path,
-            desired_access,
-            &frames,
-            PROBE_BASE.load(Ordering::Relaxed),
-            IMAGE_SIZE.load(Ordering::Relaxed),
-        );
-        log::probe_line(&line);
+        let base = PROBE_BASE.load(Ordering::Relaxed);
+        let image_size = IMAGE_SIZE.load(Ordering::Relaxed);
+        if let Some(info) = &sarc {
+            if let Some(event) =
+                super::classify_parsed_file_open(info, desired_access, &frames, base, image_size)
+            {
+                // Detour work is limited to path parsing and queueing the event.
+                super::push_event(event);
+            }
+        }
+        if log_this {
+            let line = super::format_probe_line(
+                api.name(),
+                &path,
+                desired_access,
+                &frames,
+                base,
+                image_size,
+            );
+            log::probe_line(&line);
+        }
     }
 
     /// Installs IAT patches and inline-export hooks for CreateFileW/A/2.
-    pub fn install(base: u64, probe_all_files: bool) -> Result<super::InstallSummary, String> {
+    pub fn install(
+        base: u64,
+        probe_all_files: bool,
+        detail_log: bool,
+    ) -> Result<super::InstallSummary, String> {
         if ENABLED.load(Ordering::Acquire) {
             return Ok(super::InstallSummary::default());
         }
         let (image_size, import_rva, import_size) = parse_pe_imports(base)?;
         let imports = scan_game_iat(base, import_rva, import_size);
-        for imp in &imports {
-            log::probe_line(&format!(
-                "[PROBE] IAT import dll={} func={} slot=0x{:X} ptr=0x{:X}",
-                imp.dll, imp.func, imp.slot, imp.ptr
-            ));
+        if detail_log {
+            for imp in &imports {
+                log::probe_line(&format!(
+                    "[PROBE] IAT import dll={} func={} slot=0x{:X} ptr=0x{:X}",
+                    imp.dll, imp.func, imp.slot, imp.ptr
+                ));
+            }
         }
 
         let mut iat_entries: Vec<(ApiKind, usize, usize)> = Vec::new();
@@ -885,6 +1086,7 @@ mod imp {
         PROBE_BASE.store(base, Ordering::Release);
         IMAGE_SIZE.store(image_size, Ordering::Release);
         PROBE_ALL.store(probe_all_files, Ordering::Release);
+        DETAIL_LOG.store(detail_log, Ordering::Release);
         let capture = resolve_rtl_capture_stack_backtrace();
         if capture.is_none() {
             log::warn("RtlCaptureStackBackTrace unavailable; probe frames will be empty");
@@ -1140,5 +1342,111 @@ mod tests {
             line,
             r"[PROBE] CreateFileA mode=W path=C:\save.sav frames=[]"
         );
+    }
+
+    #[test]
+    fn parse_sarc_paths_for_save_and_load() {
+        let save = r"C:\Users\me\AppData\Local\larp\data\7952987A\saves\p\id\SARC0003~f3a9b3e1a0576ae3\v2.new\manifest";
+        let parsed = parse_sarc_path(save).unwrap();
+        assert_eq!(parsed.slot, "SARC0003");
+        assert_eq!(parsed.version, 2);
+        assert!(parsed.is_new);
+        assert_eq!(parsed.file, "manifest");
+
+        let auto = r"Z:\data\saves\SARC0015~f3ad35e1a05a7da0\v2608.new\manifest";
+        let parsed = parse_sarc_path(auto).unwrap();
+        assert_eq!(parsed.slot, "SARC0015");
+        assert_eq!(parsed.version, 2608);
+        assert!(parsed.is_new);
+
+        let load = r"Z:\data\saves\SARC0003~f3a9b3e1a0576ae3\v2\blobs";
+        let parsed = parse_sarc_path(load).unwrap();
+        assert_eq!(parsed.slot, "SARC0003");
+        assert_eq!(parsed.version, 2);
+        assert!(!parsed.is_new);
+        assert_eq!(parsed.file, "blobs");
+
+        let slash = "C:/data/saves/SARC0001~abc/v7/0";
+        let parsed = parse_sarc_path(slash).unwrap();
+        assert_eq!(parsed.slot, "SARC0001");
+        assert_eq!(parsed.version, 7);
+        assert_eq!(parsed.file, "0");
+
+        assert!(parse_sarc_path(r"C:\saves\Player~333dc56ddffd8ea0\v207\manifest").is_none());
+        assert!(parse_sarc_path(r"C:\saves\SettingsProfileSettings~0b4e25\v29\manifest").is_none());
+        assert!(parse_sarc_path(r"C:\saves\SARC0003~hash\manifest").is_none());
+        assert!(parse_sarc_path(r"C:\saves\SARC0003\v2\manifest").is_none());
+        assert!(parse_sarc_path(r"C:\saves\SARC00031~hash\v2\manifest").is_none());
+    }
+
+    #[test]
+    fn classify_save_and_load_events() {
+        let base = 0x1_4000_0000u64;
+        let image_size = 0x1000_0000u64;
+        let marker = base + crate::offsets::RVA_LOAD_FILE_STACK_MARKER;
+        let other = base + 0x28D_3BC4;
+        let save = r"C:\saves\SARC0003~f3a9b3e1a0576ae3\v2.new\manifest";
+        let save_other_file = r"C:\saves\SARC0003~f3a9b3e1a0576ae3\v2.new\blobs";
+        let load = r"C:\saves\SARC0003~f3a9b3e1a0576ae3\v2\manifest";
+        let load_file = r"C:\saves\SARC0003~f3a9b3e1a0576ae3\v2\1";
+        let player = r"C:\saves\Player~333dc56ddffd8ea0\v207\manifest";
+
+        let expected_save = SaveIoEvent::Save(SlotVersion {
+            slot: "SARC0003".to_string(),
+            version: 2,
+        });
+        let expected_load = SaveIoEvent::Load(SlotVersion {
+            slot: "SARC0003".to_string(),
+            version: 2,
+        });
+
+        assert_eq!(
+            classify_file_open(save, GENERIC_WRITE, &[marker], base, image_size),
+            Some(expected_save.clone())
+        );
+        assert_eq!(
+            classify_file_open(save_other_file, GENERIC_WRITE, &[marker], base, image_size),
+            None
+        );
+        assert_eq!(
+            classify_file_open(save, GENERIC_READ, &[], base, image_size),
+            None
+        );
+        assert_eq!(
+            classify_file_open(load, GENERIC_READ, &[marker], base, image_size),
+            Some(expected_load.clone())
+        );
+        assert_eq!(
+            classify_file_open(load_file, GENERIC_READ, &[other, marker], base, image_size),
+            Some(expected_load)
+        );
+        assert_eq!(
+            classify_file_open(load, GENERIC_READ, &[other], base, image_size),
+            None
+        );
+        assert_eq!(
+            classify_file_open(load, GENERIC_READ, &[], base, image_size),
+            None
+        );
+        assert_eq!(
+            classify_file_open(player, GENERIC_READ, &[marker], base, image_size),
+            None
+        );
+        assert_eq!(
+            classify_file_open(load, GENERIC_WRITE, &[marker], base, image_size),
+            None
+        );
+    }
+
+    #[test]
+    fn stack_marker_matches_exact_rva_only_in_image() {
+        let base = 0x1000_0000u64;
+        let image_size = 0x1000_0000u64;
+        let rva = crate::offsets::RVA_LOAD_FILE_STACK_MARKER;
+        assert!(has_frame_at_rva(&[base + rva], base, image_size, rva));
+        assert!(!has_frame_at_rva(&[base], base, image_size, rva));
+        assert!(!has_frame_at_rva(&[base + rva], 0, image_size, rva));
+        assert!(!has_frame_at_rva(&[base + rva], base, 0, rva));
+        assert!(!has_frame_at_rva(&[base + rva], base, rva, rva));
     }
 }

@@ -3,7 +3,9 @@
 use crate::log;
 use crate::offsets::*;
 use crate::sector::{Mat34V, ScriptHandle, Vec4A, unpack_sector_pos};
-use crate::slot::{SlotData, StayPutPaths, VehicleTransform, load_slot, save_slot};
+use crate::slot::{
+    SidecarData, SlotData, StayPutPaths, VehicleTransform, load_slot, save_sidecar, save_slot,
+};
 use crate::time::utc_now_iso8601;
 use crate::win::{is_callable, safe_read, safe_write};
 
@@ -141,6 +143,148 @@ pub fn save_quicksave(base: u64, paths: &StayPutPaths, name: &str) -> Result<(),
         slot.in_vehicle
     ));
     Ok(())
+}
+
+/// Saves the current local player transform into `sidecar/<slot>.json` with version `version`.
+pub fn save_sidecar_for_slot(
+    base: u64,
+    paths: &StayPutPaths,
+    slot: &str,
+    version: u32,
+) -> Result<(), String> {
+    let ped =
+        read_local_ped(base).ok_or_else(|| "local_player_ped is null/unreadable".to_string())?;
+    match read_entity_type(ped) {
+        Some(ENTITY_TYPE_PED) => {}
+        Some(other) => {
+            return Err(format!(
+                "local_player_ped type is {other}, expected ped (3)"
+            ));
+        }
+        None => return Err("local_player_ped entity_type unreadable".to_string()),
+    }
+    let p = capture_entity(ped).map_err(|e| format!("capture player failed: {e}"))?;
+    let sidecar = SidecarData {
+        slot: slot.to_string(),
+        version,
+        timestamp: utc_now_iso8601(),
+        world_pos: p.world_pos,
+        right: p.right,
+        forward: p.forward,
+        up: p.up,
+    };
+    let path = paths
+        .sidecar_path(slot)
+        .ok_or_else(|| format!("invalid sidecar slot id '{slot}'"))?;
+    save_sidecar(&path, &sidecar).map_err(|e| format!("write sidecar: {e}"))?;
+    log::info(&format!(
+        "Saved sidecar slot={} version={} to {} pos=[{:.3}, {:.3}, {:.3}]",
+        slot,
+        version,
+        path.display(),
+        sidecar.world_pos[0],
+        sidecar.world_pos[1],
+        sidecar.world_pos[2]
+    ));
+    Ok(())
+}
+
+/// Applies a sidecar to the local player ped only (vehicle restoration is out of scope).
+pub fn apply_sidecar(
+    base: u64,
+    sidecar: &SidecarData,
+    zero_velocity_on_load: bool,
+) -> Result<(), String> {
+    sidecar.validate()?;
+    if is_game_paused_live(base) {
+        return Err("game is paused; sidecar teleport skipped".to_string());
+    }
+    let ped =
+        read_local_ped(base).ok_or_else(|| "local_player_ped is null/unreadable".to_string())?;
+    match read_entity_type(ped) {
+        Some(ENTITY_TYPE_PED) => {}
+        Some(other) => {
+            return Err(format!(
+                "local_player_ped type is {other}, expected ped (3)"
+            ));
+        }
+        None => return Err("local_player_ped entity_type unreadable".to_string()),
+    }
+    let pos = sidecar.player_pos_f32();
+    let mat = Mat34V::from_basis(sidecar.right, sidecar.forward, sidecar.up, pos);
+    log::info(&format!(
+        "Applying sidecar slot={} version={} pos=[{:.3}, {:.3}, {:.3}]",
+        sidecar.slot,
+        sidecar.version,
+        sidecar.world_pos[0],
+        sidecar.world_pos[1],
+        sidecar.world_pos[2]
+    ));
+    teleport_ped(base, ped, pos, &sidecar.forward, &mat)?;
+    sync_entity_physics(base, ped);
+    set_entity_heading_from_forward(base, ped, &sidecar.forward);
+    if zero_velocity_on_load {
+        zero_entity_velocity(base, ped);
+    }
+    if let Some(raw) = field_addr(ped, OFF_POS_PACKED).and_then(safe_read::<[u32; 4]>) {
+        let out = unpack_sector_pos(raw);
+        log::debug(&format!(
+            "sidecar ped packed position readback: [{:.3}, {:.3}, {:.3}]",
+            out[0], out[1], out[2]
+        ));
+    }
+    log::info("Applied sidecar player transform and synced physics");
+    Ok(())
+}
+
+/// Snapshot logged while waiting for a game load to finish.
+#[derive(Clone, Debug)]
+pub struct LoadObservation {
+    pub ped: u64,
+    pub ped_type: Option<u8>,
+    pub world_pos: Option<[f64; 3]>,
+    pub paused: bool,
+}
+
+impl LoadObservation {
+    /// A loaded world is ready when the local ped exists, is a ped, has a valid
+    /// position, and the game is no longer in a pause/loading pause.
+    ///
+    /// `DLC::GET_IS_LOADING_SCREEN_ACTIVE` only appears in GotTwoApples research docs
+    /// (`leonida-natives.tsv`, handler +0x03CCE040); neither project has a verified
+    /// way to invoke that script native, so this uses live engine state instead.
+    pub fn is_ready(&self) -> bool {
+        self.ped > 0x10000
+            && self.ped_type == Some(ENTITY_TYPE_PED)
+            && self
+                .world_pos
+                .is_some_and(|p| p.iter().all(|v| v.is_finite() && v.abs() < 250_000.0))
+            && !self.paused
+    }
+}
+
+pub fn observe_load(base: u64) -> LoadObservation {
+    let ped = base
+        .checked_add(RVA_LOCAL_PLAYER_PED)
+        .and_then(|a| usize::try_from(a).ok())
+        .and_then(safe_read::<u64>)
+        .unwrap_or(0);
+    let ped_type = if ped > 0x10000 {
+        read_entity_type(ped)
+    } else {
+        None
+    };
+    let world_pos = if ped > 0x10000 {
+        capture_entity(ped).ok().map(|c| c.world_pos)
+    } else {
+        None
+    };
+    LoadObservation {
+        ped,
+        ped_type,
+        world_pos,
+        paused: is_game_paused_live(base),
+    }
 }
 
 /// Optional pause safety check via `g_is_game_paused` (or `is_game_paused` function fallback).
@@ -284,9 +428,14 @@ fn teleport_via_setmatrix(ent: u64, mat: &Mat34V) -> Result<(), String> {
     Ok(())
 }
 
-fn teleport_ped(base: u64, ped: u64, slot: &SlotData, mat: &Mat34V) -> Result<(), String> {
-    let pos = slot.player_pos_f32();
-    let heading = heading_from_forward(&slot.forward);
+fn teleport_ped(
+    base: u64,
+    ped: u64,
+    pos: [f32; 3],
+    forward: &[f32; 4],
+    mat: &Mat34V,
+) -> Result<(), String> {
+    let heading = heading_from_forward(forward);
 
     if let Some(addr) = fn_addr(base, RVA_FN_PED_TELEPORT) {
         let world = Vec4A([pos[0], pos[1], pos[2], 0.0]);
@@ -425,7 +574,7 @@ pub fn load_quicksave(
     }
 
     let mat = Mat34V::from_basis(slot.right, slot.forward, slot.up, slot.player_pos_f32());
-    teleport_ped(base, ped, &slot, &mat)?;
+    teleport_ped(base, ped, slot.player_pos_f32(), &slot.forward, &mat)?;
     sync_entity_physics(base, ped);
     set_entity_heading_from_forward(base, ped, &slot.forward);
     if zero_velocity_on_load {

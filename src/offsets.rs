@@ -25,6 +25,12 @@ pub const VTBL_SET_POSITION: u64 = 0x178;
 pub const RVA_MAIN_TICK_CALLSITE: u64 = 0x0B0C_9BD;
 pub const RVA_MAIN_TICK_ORIG_TARGET: u64 = 0x2370_F50;
 
+// --- Save/load file stack markers ---
+// Observed in the game build whose main tick callsite is +0x0B0C9BD
+// (game_scarlett_master.exe 1.0.2.1 / larp): SARC save files opened by the
+// load path contain this return address in their CreateFileW stack.
+pub const RVA_LOAD_FILE_STACK_MARKER: u64 = 0x0289_DD17;
+
 // --- Functions ---
 pub const RVA_FN_PED_TELEPORT: u64 = 0x1CAA_D90;
 pub const RVA_FN_SET_ENTITY_VELOCITY_H: u64 = 0x5DAA_7E0;

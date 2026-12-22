@@ -39,7 +39,7 @@ impl Default for Config {
         Self {
             hotkeys: Hotkeys::default(),
             zero_velocity_on_load: true,
-            enable_save_probe: true,
+            enable_save_probe: false,
             probe_all_files: false,
         }
     }
@@ -78,12 +78,12 @@ mod tests {
         assert_eq!(cfg.hotkeys.quick_load, "F4");
         assert_eq!(cfg.hotkeys.toggle_ui, "Shift+F5");
         assert!(cfg.zero_velocity_on_load);
-        assert!(cfg.enable_save_probe);
+        assert!(!cfg.enable_save_probe);
         assert!(!cfg.probe_all_files);
         let json = serde_json::to_string_pretty(&cfg).unwrap();
         assert!(json.contains("\"quick_save\": \"F5\""));
         assert!(json.contains("\"zero_velocity_on_load\": true"));
-        assert!(json.contains("\"enable_save_probe\": true"));
+        assert!(json.contains("\"enable_save_probe\": false"));
         assert!(json.contains("\"probe_all_files\": false"));
     }
 
@@ -92,7 +92,7 @@ mod tests {
         let cfg: Config = serde_json::from_str(r#"{"zero_velocity_on_load": false}"#).unwrap();
         assert_eq!(cfg.hotkeys, Hotkeys::default());
         assert!(!cfg.zero_velocity_on_load);
-        assert!(cfg.enable_save_probe);
+        assert!(!cfg.enable_save_probe);
         assert!(!cfg.probe_all_files);
     }
 
