@@ -91,6 +91,58 @@ impl SlotData {
     }
 }
 
+/// Sidecar position file bound to a game save slot (`sidecar/SARC####.json`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SidecarData {
+    pub slot: String,
+    pub version: u32,
+    pub timestamp: String,
+    pub world_pos: [f64; 3],
+    pub right: [f32; 4],
+    pub forward: [f32; 4],
+    pub up: [f32; 4],
+}
+
+impl SidecarData {
+    pub fn validate(&self) -> Result<(), String> {
+        if !valid_world_pos(&self.world_pos) {
+            return Err("world_pos is not finite or out of range".to_string());
+        }
+        if !valid_basis(&self.right, &self.forward, &self.up) {
+            return Err("player basis is invalid".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn matches_version(&self, expected_version: u32) -> bool {
+        self.version == expected_version
+    }
+
+    pub fn player_pos_f32(&self) -> [f32; 3] {
+        [
+            self.world_pos[0] as f32,
+            self.world_pos[1] as f32,
+            self.world_pos[2] as f32,
+        ]
+    }
+}
+
+/// Result of looking up a sidecar for a load event.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SidecarLoad {
+    Missing,
+    VersionMismatch { found: u32 },
+    Loaded(SidecarData),
+}
+
+/// Returns a valid save-slot id (`SARC####`) unchanged, or `None` if it is malformed.
+pub fn is_valid_sidecar_slot(slot: &str) -> bool {
+    let b = slot.as_bytes();
+    b.len() == 8
+        && b[..4].eq_ignore_ascii_case(b"SARC")
+        && b[4..].iter().all(|c| c.is_ascii_digit())
+}
+
 /// Directory layout under `<plugin_dir>/StayPut/`.
 #[derive(Clone, Debug)]
 pub struct StayPutPaths {
@@ -124,6 +176,15 @@ impl StayPutPaths {
         self.root.join("slots")
     }
 
+    pub fn sidecar_dir(&self) -> PathBuf {
+        self.root.join("sidecar")
+    }
+
+    /// Path for a game save sidecar (`sidecar/SARC####.json`).
+    pub fn sidecar_path(&self, slot: &str) -> Option<PathBuf> {
+        is_valid_sidecar_slot(slot).then(|| self.sidecar_dir().join(format!("{slot}.json")))
+    }
+
     /// Path for slot 1..=10 (`slots/slot_01.json` .. `slots/slot_10.json`).
     pub fn slot_path(&self, slot: u8) -> Option<PathBuf> {
         (1..=10)
@@ -132,7 +193,8 @@ impl StayPutPaths {
     }
 
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
-        fs::create_dir_all(self.slots_dir())
+        fs::create_dir_all(self.slots_dir())?;
+        fs::create_dir_all(self.sidecar_dir())
     }
 }
 
@@ -182,6 +244,34 @@ pub fn load_slot(path: &Path) -> Result<SlotData, String> {
     slot.validate()
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(slot)
+}
+
+pub fn save_sidecar(path: &Path, data: &SidecarData) -> Result<(), String> {
+    data.validate()?;
+    write_json_atomic(path, data)
+}
+
+pub fn load_sidecar(path: &Path) -> Result<SidecarData, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let data: SidecarData =
+        serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    data.validate()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(data)
+}
+
+/// Loads a sidecar only when it exists and its saved game version matches.
+pub fn load_sidecar_for(path: &Path, expected_version: u32) -> Result<SidecarLoad, String> {
+    if !path.exists() {
+        return Ok(SidecarLoad::Missing);
+    }
+    let data = load_sidecar(path)?;
+    if !data.matches_version(expected_version) {
+        return Ok(SidecarLoad::VersionMismatch {
+            found: data.version,
+        });
+    }
+    Ok(SidecarLoad::Loaded(data))
 }
 
 // Keep offsets referenced in host builds where game code is not compiled.
@@ -289,5 +379,54 @@ mod tests {
         let mut slot = sample_slot(true);
         slot.vehicle = None;
         assert!(slot.validate().is_err());
+
+        let mut sidecar = sample_sidecar(2);
+        sidecar.up = [0.0; 4];
+        assert!(sidecar.validate().is_err());
+    }
+
+    fn sample_sidecar(version: u32) -> SidecarData {
+        SidecarData {
+            slot: "SARC0003".to_string(),
+            version,
+            timestamp: "2026-12-21T01:02:03Z".to_string(),
+            world_pos: [123.5, -456.25, 78.125],
+            right: [1.0, 0.0, 0.0, 0.0],
+            forward: [0.0, 1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0, 0.0],
+        }
+    }
+
+    #[test]
+    fn sidecar_path_round_trip_and_version_matching() {
+        let dir = temp_dir("sidecar");
+        let paths = StayPutPaths::new(&dir);
+        paths.ensure_dirs().unwrap();
+        assert_eq!(
+            paths.sidecar_path("SARC0003").unwrap(),
+            dir.join("StayPut").join("sidecar").join("SARC0003.json")
+        );
+        assert!(paths.sidecar_path("../SARC0003").is_none());
+        assert!(paths.sidecar_path("SARC003").is_none());
+        assert!(paths.sidecar_path("SARC00AB").is_none());
+        assert!(is_valid_sidecar_slot("SARC0015"));
+
+        let path = paths.sidecar_path("SARC0003").unwrap();
+        let sidecar = sample_sidecar(2);
+        save_sidecar(&path, &sidecar).unwrap();
+        assert!(sidecar.matches_version(2));
+        assert!(!sidecar.matches_version(3));
+        assert_eq!(
+            load_sidecar_for(&path, 2).unwrap(),
+            SidecarLoad::Loaded(sidecar)
+        );
+        assert_eq!(
+            load_sidecar_for(&path, 3).unwrap(),
+            SidecarLoad::VersionMismatch { found: 2 }
+        );
+        let missing = paths.sidecar_path("SARC9999").unwrap();
+        assert_eq!(load_sidecar_for(&missing, 2).unwrap(), SidecarLoad::Missing);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
