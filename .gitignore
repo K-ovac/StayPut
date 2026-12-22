@@ -4,3 +4,4 @@ Cargo.lock.bak
 *.pdb
 *.log
 *.tmp
+TASK.md
